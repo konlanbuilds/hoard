@@ -4,7 +4,6 @@ import (
 	"io"
 	"log"
 	"os"
-	"time"
 
 	"github.com/konlanbuilds/hoard/p2p"
 )
@@ -37,13 +36,9 @@ func main() {
 	fs3 := makeServer(":5000", ":3000", ":7000")
 
 	go func() { log.Fatal(fs1.Start()) }()
-	// time.Sleep(500 * time.Millisecond)
 	go func() { log.Fatal(fs2.Start()) }()
 
-	time.Sleep(5 * time.Millisecond)
-
 	go fs3.Start()
-	time.Sleep(2 * time.Second)
 
 	const key = "test_file.mp4"
 
