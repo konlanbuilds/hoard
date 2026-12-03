@@ -19,6 +19,8 @@ type TCPPeer struct {
 	outbound bool
 
 	wg *sync.WaitGroup
+
+	authenticatedRemoteID string
 }
 
 func NewTCPPeer(conn net.Conn, outbound bool) *TCPPeer {
@@ -27,6 +29,14 @@ func NewTCPPeer(conn net.Conn, outbound bool) *TCPPeer {
 		outbound: outbound,
 		wg:       &sync.WaitGroup{},
 	}
+}
+
+func (p *TCPPeer) AuthenticatedRemoteID() string {
+	return p.authenticatedRemoteID
+}
+
+func (p *TCPPeer) setAuthenticatedRemoteID(id string) {
+	p.authenticatedRemoteID = id
 }
 
 func (p *TCPPeer) CloseStream() {
@@ -42,6 +52,7 @@ type TCPTransportOpts struct {
 	HandshakeFunc HandshakeFunc
 	Decoder       Decoder
 	OnPeer        func(Peer) error
+	OnPeerClose   func(Peer)
 }
 
 type TCPTransport struct {
@@ -105,12 +116,15 @@ func (t *TCPTransport) startAcceptLoop() {
 
 func (t *TCPTransport) handleConn(conn net.Conn, outbound bool) {
 	var err error
+	peer := NewTCPPeer(conn, outbound)
+	registered := false
 	defer func() {
+		if registered && t.OnPeerClose != nil {
+			t.OnPeerClose(peer)
+		}
 		fmt.Printf("dropping peer connection: %s", err)
 		conn.Close()
 	}()
-
-	peer := NewTCPPeer(conn, outbound)
 
 	if err = t.HandshakeFunc(peer); err != nil {
 		return
@@ -121,6 +135,7 @@ func (t *TCPTransport) handleConn(conn net.Conn, outbound bool) {
 			return
 		}
 	}
+	registered = true
 	// Read loop
 	for {
 		rpc := RPC{}
@@ -130,7 +145,10 @@ func (t *TCPTransport) handleConn(conn net.Conn, outbound bool) {
 			return
 		}
 
-		rpc.From = conn.RemoteAddr().String()
+		rpc.From = peer.AuthenticatedRemoteID()
+		if rpc.From == "" {
+			rpc.From = conn.RemoteAddr().String()
+		}
 
 		if rpc.Stream {
 			peer.wg.Add(1)

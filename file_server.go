@@ -84,6 +84,15 @@ func (fs *FileServer) getPeer(from string) (p2p.Peer, bool) {
 	return peer, ok
 }
 
+func peerMapID(peer p2p.Peer) string {
+	if authenticated, ok := peer.(interface{ AuthenticatedRemoteID() string }); ok {
+		if id := authenticated.AuthenticatedRemoteID(); id != "" {
+			return id
+		}
+	}
+	return peer.RemoteAddr().String()
+}
+
 func (fs *FileServer) PeerAddresses() []string {
 	fs.peerLock.Lock()
 	defer fs.peerLock.Unlock()
@@ -258,9 +267,23 @@ func (fs *FileServer) OnPeer(p p2p.Peer) error {
 	fs.peerLock.Lock()
 	defer fs.peerLock.Unlock()
 
-	fs.peers[p.RemoteAddr().String()] = p
-	log.Printf("Connected with remote %s\n", p.RemoteAddr())
+	id := peerMapID(p)
+	if _, exists := fs.peers[id]; exists {
+		return fmt.Errorf("peer %s is already connected", id)
+	}
+	fs.peers[id] = p
+	log.Printf("Connected with remote %s\n", id)
 	return nil
+}
+
+func (fs *FileServer) OnPeerClosed(p p2p.Peer) {
+	id := peerMapID(p)
+	fs.peerLock.Lock()
+	defer fs.peerLock.Unlock()
+
+	if current, ok := fs.peers[id]; ok && current == p {
+		delete(fs.peers, id)
+	}
 }
 
 func (fs *FileServer) loop() {

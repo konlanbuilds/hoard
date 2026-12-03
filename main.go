@@ -13,10 +13,14 @@ import (
 	"github.com/konlanbuilds/hoard/p2p"
 )
 
-func makeServer(listenAddr string, nodes ...string) *FileServer {
+func makeServer(listenAddr, nodeID string, secret []byte, nodes ...string) (*FileServer, error) {
+	handshake, err := p2p.NewAuthenticatedHandshake(nodeID, secret)
+	if err != nil {
+		return nil, err
+	}
 	tcpTransportOpts := p2p.TCPTransportOpts{
 		ListenAddr:    listenAddr,
-		HandshakeFunc: p2p.NOPHandshakeFunc,
+		HandshakeFunc: handshake,
 		Decoder:       p2p.DefaultDecoder{},
 	}
 
@@ -32,7 +36,8 @@ func makeServer(listenAddr string, nodes ...string) *FileServer {
 	fs := NewFileServer(fileServerOptions)
 
 	tcpTransport.OnPeer = fs.OnPeer
-	return fs
+	tcpTransport.OnPeerClose = fs.OnPeerClosed
+	return fs, nil
 }
 
 func main() {
@@ -43,7 +48,15 @@ func main() {
 		bootstrap = strings.Split(value, ",")
 	}
 
-	fs := makeServer(p2pAddr, bootstrap...)
+	nodeID, hasNodeID := os.LookupEnv("HOARD_NODE_ID")
+	secret, hasSecret := os.LookupEnv("HOARD_P2P_SECRET")
+	if !hasNodeID || !hasSecret {
+		log.Fatal("HOARD_NODE_ID and HOARD_P2P_SECRET must be set")
+	}
+	fs, err := makeServer(p2pAddr, nodeID, []byte(secret), bootstrap...)
+	if err != nil {
+		log.Fatalf("invalid peer authentication configuration: %v", err)
+	}
 	httpServer := NewHTTPServer(fs, HTTPServerOptions{Addr: httpAddr})
 	startErr := make(chan error, 1)
 	go func() { startErr <- fs.Start() }()

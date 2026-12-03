@@ -16,6 +16,7 @@ storage concerns.
 - Content-addressed file layout using SHA-256-derived paths
 - Local streaming reads and writes
 - Peer-to-peer TCP connections
+- Versioned mutual HMAC-SHA256 peer authentication
 - Explicit peer bootstrapping
 - File announcements and replication to connected peers
 - On-demand retrieval of files from peers
@@ -107,8 +108,26 @@ make run
 ```
 
 The binary starts one P2P node and an HTTP API. Configure it with
+`HOARD_NODE_ID` (a unique, stable identifier for this node),
+`HOARD_P2P_SECRET` (a shared secret of at least 32 bytes),
 `HOARD_P2P_ADDR`, `HOARD_HTTP_ADDR`, `HOARD_BOOTSTRAP` (comma-separated peer
-addresses), and `HOARD_API_TOKEN`.
+addresses), and `HOARD_API_TOKEN`. Every node in a network must use the same
+P2P secret and a distinct stable node ID. Missing or invalid peer identity
+settings cause the executable to fail at startup; it does not fall back to an
+unauthenticated handshake.
+
+For a local single-node launch, generate a random secret at runtime rather
+than putting a credential in a script or source file:
+
+```bash
+export HOARD_NODE_ID="local-node-1"
+export HOARD_P2P_SECRET="$(openssl rand -hex 32)"
+make run
+```
+
+For a multi-node network, provision the same generated secret to every node
+through a secure secret-management channel, while assigning each node its own
+stable ID. Do not generate a different secret independently on each node.
 
 ### HTTP API
 
@@ -167,10 +186,19 @@ which keeps storage identity separate from the storage implementation.
 ## Security considerations
 
 File contents transferred between peers are encrypted using the configured
-encryption key. The current example uses a no-op handshake and is intended for
-local development rather than untrusted networks. Production deployments
-should provide authenticated peer handshakes, secure key distribution, access
-control, and transport-level identity verification.
+encryption key. The executable requires `HOARD_NODE_ID` and
+`HOARD_P2P_SECRET`; the secret must be at least 32 bytes. Peers authenticate
+each other with a versioned mutual HMAC-SHA256 handshake using fresh nonces
+before a connection is accepted. All nodes in a network must share the same
+secret and use distinct, stable IDs. Missing or invalid settings fail startup.
+The shared secret authenticates membership in that group, not individual
+authorization: any holder can claim another node ID.
+
+Handshake authentication does not encrypt the transport or replace secure
+secret distribution. Protect the shared secret in transit and at rest, and use
+additional transport protection where network confidentiality is required.
+Custom transports and a NOP handshake remain available for tests or explicit
+development use, but the executable does not silently fall back to them.
 
 ## Current limitations
 
@@ -178,10 +206,15 @@ Hoard is an active systems project and is not yet a production-ready
 distributed filesystem. Current limitations include:
 
 - Peer discovery requires configured bootstrap addresses.
-- The default handshake does not authenticate peer identity.
+- The authenticated handshake does not encrypt the transport; secret
+  distribution and transport confidentiality remain deployment
+  responsibilities.
 - There is no durable metadata database or crash-recovery protocol.
 - Replication does not yet provide quorum guarantees or conflict resolution.
-- Peer liveness, reconnect backoff, and membership management are minimal.
+- Disconnected peers are removed from the active map, but automatic reconnect,
+  backoff, and stronger membership management remain minimal.
+- The shared P2P secret does not provide per-node identity authorization; any
+  node holding it can claim another node's ID.
 - Configuration, metrics, tracing, and operational tooling are still limited.
 - The example is a development program, not a deployment daemon.
 
@@ -192,8 +225,8 @@ and operable:
 
 1. **Automatic LAN peer discovery** using UDP multicast or broadcast, with
    announcements, peer expiry, duplicate suppression, and reconnect behavior.
-2. **Authenticated peer identity** in the TCP handshake, including protocol
-   version negotiation and connection deduplication.
+2. **Peer connection deduplication** and stronger membership behavior on top of
+   the authenticated, versioned TCP handshake.
 3. **Reliable replication semantics** with acknowledgements, retry policy,
    conflict handling, and configurable replication targets.
 4. **Durability and recovery** through write-ahead logging, metadata

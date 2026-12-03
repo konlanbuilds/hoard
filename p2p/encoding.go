@@ -20,8 +20,8 @@ type DefaultDecoder struct{}
 func (dec DefaultDecoder) Decode(r io.Reader, msg *RPC) error {
 
 	peekBuf := make([]byte, 1)
-	if _, err := r.Read(peekBuf); err != nil {
-		return nil
+	if _, err := io.ReadFull(r, peekBuf); err != nil {
+		return err
 	}
 
 	// In case of a stream
