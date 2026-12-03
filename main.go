@@ -1,9 +1,14 @@
 package main
 
 import (
-	"io"
+	"context"
 	"log"
+	"net/http"
 	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
 
 	"github.com/konlanbuilds/hoard/p2p"
 )
@@ -31,53 +36,44 @@ func makeServer(listenAddr string, nodes ...string) *FileServer {
 }
 
 func main() {
-	fs1 := makeServer(":3000", "")
-	fs2 := makeServer(":7000", "")
-	fs3 := makeServer(":5000", ":3000", ":7000")
-
-	go func() { log.Fatal(fs1.Start()) }()
-	go func() { log.Fatal(fs2.Start()) }()
-
-	go fs3.Start()
-
-	const key = "test_file.mp4"
-
-	file, err := os.Open(key)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer file.Close()
-
-	info, err := file.Stat()
-	if err != nil {
-		log.Fatal(err)
+	p2pAddr := envOrDefault("HOARD_P2P_ADDR", ":3000")
+	httpAddr := envOrDefault("HOARD_HTTP_ADDR", ":8080")
+	var bootstrap []string
+	if value := os.Getenv("HOARD_BOOTSTRAP"); value != "" {
+		bootstrap = strings.Split(value, ",")
 	}
 
-	if err := fs3.StoreData(fs3.ID, key, file); err != nil {
-		log.Fatal(err)
-	}
-
-	if err := fs3.storage.Delete(fs3.ID, key); err != nil {
-		log.Fatal(err)
-	}
-
-	r, err := fs3.GetData(key)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer func() {
-		if closer, ok := r.(io.Closer); ok {
-			closer.Close()
+	fs := makeServer(p2pAddr, bootstrap...)
+	httpServer := NewHTTPServer(fs, HTTPServerOptions{Addr: httpAddr})
+	startErr := make(chan error, 1)
+	go func() { startErr <- fs.Start() }()
+	go func() {
+		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			startErr <- err
 		}
 	}()
 
-	recoveredSize, err := io.Copy(io.Discard, r)
-	if err != nil {
-		log.Fatal(err)
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	select {
+	case sig := <-signals:
+		log.Printf("received %s, shutting down", sig)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpServer.Shutdown(ctx); err != nil {
+			log.Printf("HTTP shutdown error: %v", err)
+		}
+		fs.Quit()
+	case err := <-startErr:
+		if err != nil {
+			log.Fatal(err)
+		}
 	}
-	if recoveredSize != info.Size() {
-		log.Fatalf("recovered file size mismatch: got %d bytes, want %d", recoveredSize, info.Size())
-	}
+}
 
-	log.Printf("successfully replicated and recovered %s (%d bytes)", key, recoveredSize)
+func envOrDefault(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+	return fallback
 }

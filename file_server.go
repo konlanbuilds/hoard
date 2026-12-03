@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"sync"
 	"time"
 
@@ -26,6 +27,7 @@ type FileServer struct {
 	FileServerOptions
 
 	peerLock  sync.Mutex
+	storeLock sync.Mutex
 	peers     map[string]p2p.Peer
 	storage   *Storage
 	quickChan chan struct{}
@@ -80,6 +82,17 @@ func (fs *FileServer) getPeer(from string) (p2p.Peer, bool) {
 
 	peer, ok := fs.peers[from]
 	return peer, ok
+}
+
+func (fs *FileServer) PeerAddresses() []string {
+	fs.peerLock.Lock()
+	defer fs.peerLock.Unlock()
+
+	peers := make([]string, 0, len(fs.peers))
+	for _, peer := range fs.peers {
+		peers = append(peers, peer.RemoteAddr().String())
+	}
+	return peers
 }
 
 type Message struct {
@@ -152,7 +165,7 @@ func (fs *FileServer) GetData(key string) (io.Reader, error) {
 	}
 
 	if !fetched {
-		return nil, fmt.Errorf("file (%s) was not found on any peer", key)
+		return nil, fmt.Errorf("file (%s) was not found on any peer: %w", key, ErrFileNotFound)
 	}
 
 	_, r, err := fs.storage.Read(fs.ID, key)
@@ -162,15 +175,22 @@ func (fs *FileServer) GetData(key string) (io.Reader, error) {
 func (fs *FileServer) StoreData(id, key string, r io.Reader) error {
 	// 1. Store  file to disk
 	// 2.Broadcast file to all known peers on the network
+	fs.storeLock.Lock()
+	defer fs.storeLock.Unlock()
 
-	var (
-		fileBuffer = new(bytes.Buffer)
-		tee        = io.TeeReader(r, fileBuffer)
-	)
-
-	size, err := fs.storage.Write(id, key, tee)
+	spool, err := os.CreateTemp("", "hoard-upload-*")
 	if err != nil {
 		return err
+	}
+	spoolName := spool.Name()
+	defer os.Remove(spoolName)
+
+	size, copyErr := io.Copy(spool, r)
+	if err := spool.Close(); err != nil && copyErr == nil {
+		copyErr = err
+	}
+	if copyErr != nil {
+		return copyErr
 	}
 
 	msg := Message{
@@ -185,6 +205,18 @@ func (fs *FileServer) StoreData(id, key string, r io.Reader) error {
 		return err
 	}
 
+	file, err := os.Open(spoolName)
+	if err != nil {
+		return err
+	}
+	_, copyErr = fs.storage.Write(id, key, file)
+	if err := file.Close(); err != nil && copyErr == nil {
+		copyErr = err
+	}
+	if copyErr != nil {
+		return copyErr
+	}
+
 	time.Sleep(time.Millisecond * 5)
 
 	peers := []io.Writer{}
@@ -192,9 +224,17 @@ func (fs *FileServer) StoreData(id, key string, r io.Reader) error {
 		peers = append(peers, peer)
 	}
 
+	file, err = os.Open(spoolName)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
 	mulWriter := io.MultiWriter(peers...)
-	mulWriter.Write([]byte{p2p.IncomingStream})
-	n, err := copyEncrypt(fs.EncKey, fileBuffer, mulWriter)
+	if _, err := mulWriter.Write([]byte{p2p.IncomingStream}); err != nil {
+		return err
+	}
+	n, err := copyEncrypt(fs.EncKey, file, mulWriter)
 	if err != nil {
 		return err
 	}
@@ -202,6 +242,12 @@ func (fs *FileServer) StoreData(id, key string, r io.Reader) error {
 	fmt.Printf("[%s] received and written (%d) bytes to disk: ", fs.Transport.Addr(), n)
 
 	return nil
+}
+
+func (fs *FileServer) DeleteData(key string) error {
+	fs.storeLock.Lock()
+	defer fs.storeLock.Unlock()
+	return fs.storage.Delete(fs.ID, key)
 }
 
 func (fs *FileServer) Quit() {

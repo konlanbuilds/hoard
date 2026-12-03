@@ -1,5 +1,6 @@
 {
     "editor.autoClosingDelete": "auto",
+    "editor.inlineSuggest.enabled": true,
     "editor.formatOnSave": true,
     "files.autoSave": "afterDelay",
     "editor.defaultFormatter": "golang.go"

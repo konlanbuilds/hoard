@@ -157,9 +157,12 @@ func (s *Storage) Delete(id, key string) error {
 	defer func() {
 		log.Printf("deleted [%s] from disk", pathKey.FileName)
 	}()
-	firstpathNameRoot := fmt.Sprintf("%s/%s/%s", s.Root, id, pathKey.firstPathName())
+	fullPathRoot := fmt.Sprintf("%s/%s/%s", s.Root, id, pathKey.FullPath())
 
-	return os.RemoveAll(firstpathNameRoot)
+	if err := os.Remove(fullPathRoot); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func (s *Storage) Clear() error {

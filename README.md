@@ -20,6 +20,7 @@ storage concerns.
 - File announcements and replication to connected peers
 - On-demand retrieval of files from peers
 - Streaming encrypted transfers between nodes
+- HTTP API with bearer-token authentication and bounded uploads
 - Pluggable transport, decoder, handshake, and path-transformation
   abstractions
 - Concurrent peer management with safe peer snapshots
@@ -105,9 +106,31 @@ The binary is written to `bin/fs`. Run the example network with:
 make run
 ```
 
-The current example starts several local nodes and uses explicit bootstrap
-addresses to establish connections. Each node writes to a separate directory,
-such as `hoard_:3000_network/`.
+The binary starts one P2P node and an HTTP API. Configure it with
+`HOARD_P2P_ADDR`, `HOARD_HTTP_ADDR`, `HOARD_BOOTSTRAP` (comma-separated peer
+addresses), and `HOARD_API_TOKEN`.
+
+### HTTP API
+
+Set `HOARD_API_TOKEN` before starting the binary, then use the token for API
+requests:
+
+```bash
+export HOARD_API_TOKEN=local-development-token
+make run
+
+curl -X PUT -H "Authorization: Bearer $HOARD_API_TOKEN" \
+   --data-binary @photo.jpg http://localhost:8080/files/photo.jpg
+curl -H "Authorization: Bearer $HOARD_API_TOKEN" \
+   http://localhost:8080/files/photo.jpg -o recovered.jpg
+curl -X DELETE -H "Authorization: Bearer $HOARD_API_TOKEN" \
+   http://localhost:8080/files/photo.jpg
+curl -H "Authorization: Bearer $HOARD_API_TOKEN" http://localhost:8080/healthz
+curl -H "Authorization: Bearer $HOARD_API_TOKEN" http://localhost:8080/peers
+```
+
+`PUT` returns `201 Created` for a new file and `200 OK` for replacement. Uploads
+are capped at 1 GiB by default, and file bodies are streamed through storage.
 
 ## Repository layout
 
