@@ -2,8 +2,9 @@ package main
 
 import (
 	"bytes"
-	"encoding/binary"
+	"context"
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -27,10 +28,21 @@ type FileServer struct {
 	FileServerOptions
 
 	peerLock  sync.Mutex
+	writeLock sync.Mutex
 	storeLock sync.Mutex
+	quitOnce  sync.Once
+	getLock   sync.Mutex
+	pendingMu sync.Mutex
 	peers     map[string]p2p.Peer
+	pending   map[string]*pendingGet
 	storage   *Storage
 	quickChan chan struct{}
+}
+
+type pendingGet struct {
+	key    string
+	peerID string
+	result chan error
 }
 
 func NewFileServer(opts FileServerOptions) *FileServer {
@@ -46,23 +58,58 @@ func NewFileServer(opts FileServerOptions) *FileServer {
 		storage:           NewStorage(storageOptions),
 		quickChan:         make(chan struct{}),
 		peers:             make(map[string]p2p.Peer),
+		pending:           make(map[string]*pendingGet),
 	}
 }
 
-func (fs *FileServer) broadcast(msg *Message) error {
+func encodeMessage(msg *Message) ([]byte, error) {
 	buf := new(bytes.Buffer)
 	if err := gob.NewEncoder(buf).Encode(msg); err != nil {
+		return nil, err
+	}
+	return p2p.EncodeMessage(buf.Bytes())
+}
+
+func (fs *FileServer) sendMessage(peer p2p.Peer, msg *Message) error {
+	frame, err := encodeMessage(msg)
+	if err != nil {
 		return err
 	}
 
-	for _, peer := range fs.peersSnapshot() {
-		peer.Send([]byte{p2p.IncomingMessage})
-		if err := peer.Send(buf.Bytes()); err != nil {
-			return err
-		}
+	fs.writeLock.Lock()
+	err = peer.Send(frame)
+	fs.writeLock.Unlock()
+	if err != nil {
+		return errors.Join(fmt.Errorf("send message to peer %s: %w", peer.RemoteAddr(), err), peer.Close())
 	}
-
 	return nil
+}
+
+func (fs *FileServer) registerGet(requestID, key string, peerID string) *pendingGet {
+	request := &pendingGet{key: key, peerID: peerID, result: make(chan error, 1)}
+	fs.pendingMu.Lock()
+	fs.pending[requestID] = request
+	fs.pendingMu.Unlock()
+	return request
+}
+
+func (fs *FileServer) takeGet(requestID string) *pendingGet {
+	fs.pendingMu.Lock()
+	defer fs.pendingMu.Unlock()
+	request := fs.pending[requestID]
+	delete(fs.pending, requestID)
+	return request
+}
+
+func (fs *FileServer) takeGetFromPeer(requestID, peerID string) *pendingGet {
+	fs.pendingMu.Lock()
+	defer fs.pendingMu.Unlock()
+	request := fs.pending[requestID]
+	if request == nil || request.peerID != peerID {
+		return nil
+	}
+	delete(fs.pending, requestID)
+	return request
 }
 
 func (fs *FileServer) peersSnapshot() []p2p.Peer {
@@ -104,6 +151,11 @@ func (fs *FileServer) PeerAddresses() []string {
 	return peers
 }
 
+// HasData reports whether the local node has the file.
+func (fs *FileServer) HasData(key string) bool {
+	return fs.storage.Has(fs.ID, key)
+}
+
 type Message struct {
 	Payload any
 }
@@ -115,11 +167,18 @@ type MessageStoreFile struct {
 }
 
 type MessageGetFile struct {
-	ID  string
-	Key string
+	ID        string
+	Key       string
+	RequestID string
 }
 
-func (fs *FileServer) GetData(key string) (io.Reader, error) {
+type MessageGetFileResponse struct {
+	RequestID string
+	Size      int64
+	Found     bool
+}
+
+func (fs *FileServer) GetData(key string) (io.ReadCloser, error) {
 	if fs.storage.Has(fs.ID, key) {
 		fmt.Printf("[%s] serving file (%s) from local disk\n", fs.Transport.Addr(), key)
 		_, r, err := fs.storage.Read(fs.ID, key)
@@ -128,62 +187,51 @@ func (fs *FileServer) GetData(key string) (io.Reader, error) {
 
 	fmt.Printf("[%s] does not have file (%s) locally, fetching from network...\n", fs.Transport.Addr(), key)
 
-	message := Message{
-		Payload: MessageGetFile{
-			ID:  fs.ID,
-			Key: key,
-		},
-	}
+	fs.getLock.Lock()
+	defer fs.getLock.Unlock()
 
-	if err := fs.broadcast(&message); err != nil {
-		return nil, err
-	}
-
-	time.Sleep(time.Millisecond * 300)
-
-	var fetched bool
+	var requestErr error
 	for _, peer := range fs.peersSnapshot() {
-		// First read the file size, so we can limit the amount of bytes we
-		// read from the connection, to prevent it from hanging.
-		// A negative size means the peer does not have the file.
-		var fileSize int64
-		if err := binary.Read(peer, binary.LittleEndian, &fileSize); err != nil {
+		requestID := generateID()
+		pending := fs.registerGet(requestID, key, peerMapID(peer))
+		message := Message{
+			Payload: MessageGetFile{
+				ID:        fs.ID,
+				Key:       key,
+				RequestID: requestID,
+			},
+		}
+		if err := fs.sendMessage(peer, &message); err != nil {
+			fs.takeGet(requestID)
+			requestErr = errors.Join(requestErr, err)
 			continue
 		}
 
-		if fileSize < 0 {
-			peer.CloseStream()
-			continue
-		}
-
-		// Drain every response so no peer is left waiting on an open stream,
-		// even if we already fetched the file from another peer.
-		limited := &io.LimitedReader{R: peer, N: fileSize}
-		if !fetched {
-			n, err := fs.storage.WriteDecrypt(fs.EncKey, fs.ID, key, limited)
+		timer := time.NewTimer(30 * time.Second)
+		select {
+		case err := <-pending.result:
+			timer.Stop()
+			if errors.Is(err, ErrFileNotFound) {
+				continue
+			}
 			if err != nil {
-				io.Copy(io.Discard, limited)
-				peer.CloseStream()
 				return nil, err
 			}
-			fmt.Printf("[%s] received (%d) bytes over the network from (%s)\n", fs.Transport.Addr(), n, peer.RemoteAddr())
-			fetched = true
+			_, reader, err := fs.storage.Read(fs.ID, key)
+			return reader, err
+		case <-timer.C:
+			fs.takeGet(requestID)
+			requestErr = errors.Join(requestErr, fmt.Errorf("peer %s did not respond: %w", peer.RemoteAddr(), context.DeadlineExceeded))
 		}
-		io.Copy(io.Discard, limited)
-		peer.CloseStream()
 	}
 
-	if !fetched {
-		return nil, fmt.Errorf("file (%s) was not found on any peer: %w", key, ErrFileNotFound)
+	if requestErr != nil {
+		return nil, requestErr
 	}
-
-	_, r, err := fs.storage.Read(fs.ID, key)
-	return r, err
+	return nil, fmt.Errorf("file (%s) was not found on any peer: %w", key, ErrFileNotFound)
 }
 
 func (fs *FileServer) StoreData(id, key string, r io.Reader) error {
-	// 1. Store  file to disk
-	// 2.Broadcast file to all known peers on the network
 	fs.storeLock.Lock()
 	defer fs.storeLock.Unlock()
 
@@ -202,15 +250,14 @@ func (fs *FileServer) StoreData(id, key string, r io.Reader) error {
 		return copyErr
 	}
 
-	msg := Message{
+	frame, err := encodeMessage(&Message{
 		Payload: MessageStoreFile{
 			ID:   id,
 			Key:  key,
-			Size: size + 16,
+			Size: size + encryptionOverhead,
 		},
-	}
-
-	if err := fs.broadcast(&msg); err != nil {
+	})
+	if err != nil {
 		return err
 	}
 
@@ -218,39 +265,58 @@ func (fs *FileServer) StoreData(id, key string, r io.Reader) error {
 	if err != nil {
 		return err
 	}
-	_, copyErr = fs.storage.Write(id, key, file)
-	if err := file.Close(); err != nil && copyErr == nil {
-		copyErr = err
+
+	peers := fs.peersSnapshot()
+	replicationErr := func() error {
+		fs.writeLock.Lock()
+		defer fs.writeLock.Unlock()
+
+		var replicationErr error
+		streamPeers := make([]p2p.Peer, 0, len(peers))
+		for _, peer := range peers {
+			if err := peer.Send(frame); err != nil {
+				closeErr := peer.Close()
+				replicationErr = errors.Join(replicationErr, fmt.Errorf("send file metadata to peer %s: %w", peer.RemoteAddr(), err), closeErr)
+				continue
+			}
+			streamPeers = append(streamPeers, peer)
+		}
+
+		for _, peer := range streamPeers {
+			if _, err := file.Seek(0, io.SeekStart); err != nil {
+				for _, pendingPeer := range streamPeers {
+					_ = pendingPeer.Close()
+				}
+				return errors.Join(replicationErr, err)
+			}
+			if err := peer.Send([]byte{p2p.IncomingStream}); err != nil {
+				_ = peer.Close()
+				replicationErr = errors.Join(replicationErr, fmt.Errorf("start stream to peer %s: %w", peer.RemoteAddr(), err))
+				continue
+			}
+			n, err := copyEncrypt(fs.EncKey, file, peer)
+			if err != nil {
+				_ = peer.Close()
+				replicationErr = errors.Join(replicationErr, fmt.Errorf("stream file to peer %s: %w", peer.RemoteAddr(), err))
+				continue
+			}
+			fmt.Printf("[%s] streamed (%d) bytes to %s\n", fs.Transport.Addr(), n, peer.RemoteAddr())
+		}
+		return replicationErr
+	}()
+
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return errors.Join(replicationErr, err, file.Close())
 	}
-	if copyErr != nil {
-		return copyErr
+	_, writeErr := fs.storage.Write(id, key, file)
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil {
+		return errors.Join(replicationErr, writeErr, closeErr)
 	}
 
-	time.Sleep(time.Millisecond * 5)
+	fmt.Printf("[%s] received and written (%d) bytes to disk: ", fs.Transport.Addr(), size)
 
-	peers := []io.Writer{}
-	for _, peer := range fs.peersSnapshot() {
-		peers = append(peers, peer)
-	}
-
-	file, err = os.Open(spoolName)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	mulWriter := io.MultiWriter(peers...)
-	if _, err := mulWriter.Write([]byte{p2p.IncomingStream}); err != nil {
-		return err
-	}
-	n, err := copyEncrypt(fs.EncKey, file, mulWriter)
-	if err != nil {
-		return err
-	}
-
-	fmt.Printf("[%s] received and written (%d) bytes to disk: ", fs.Transport.Addr(), n)
-
-	return nil
+	return replicationErr
 }
 
 func (fs *FileServer) DeleteData(key string) error {
@@ -260,7 +326,9 @@ func (fs *FileServer) DeleteData(key string) error {
 }
 
 func (fs *FileServer) Quit() {
-	close(fs.quickChan)
+	fs.quitOnce.Do(func() {
+		close(fs.quickChan)
+	})
 }
 
 func (fs *FileServer) OnPeer(p p2p.Peer) error {
@@ -298,6 +366,7 @@ func (fs *FileServer) loop() {
 			var message Message
 			if err := gob.NewDecoder(bytes.NewReader(rpc.Payload)).Decode(&message); err != nil {
 				log.Println("decoding error: ", err)
+				continue
 			}
 			if err := fs.handleMessage(rpc.From, &message); err != nil {
 				log.Println("handle message error: ", err)
@@ -315,6 +384,8 @@ func (fs *FileServer) handleMessage(from string, message *Message) error {
 		return fs.handleMessageStoreFile(from, v)
 	case MessageGetFile:
 		return fs.handleMessageGetFile(from, v)
+	case MessageGetFileResponse:
+		return fs.handleMessageGetFileResponse(from, v)
 	}
 
 	return nil
@@ -326,38 +397,90 @@ func (fs *FileServer) handleMessageGetFile(from string, msg MessageGetFile) erro
 		return fmt.Errorf("peer %s not in map", from)
 	}
 
-	// Always send the incoming stream marker first. The requester reads a size
-	// from every peer it asked, so peers without the file must respond too.
-	if err := peer.Send([]byte{p2p.IncomingStream}); err != nil {
-		return err
-	}
-
 	if !fs.storage.Has(msg.ID, msg.Key) {
-		// Negative size tells the requester this peer does not have the file.
-		return binary.Write(peer, binary.LittleEndian, int64(-1))
+		return fs.sendMessage(peer, &Message{
+			Payload: MessageGetFileResponse{RequestID: msg.RequestID},
+		})
 	}
 
-	fmt.Printf("[%s] serving file (%s) over the network\n", fs.Transport.Addr(), msg.Key)
 	fileSize, r, err := fs.storage.Read(msg.ID, msg.Key)
 	if err != nil {
 		return err
 	}
+	defer r.Close()
 
-	if rc, ok := r.(io.ReadCloser); ok {
-		defer rc.Close()
-	}
-
-	// Send the file size as an int64, then the file contents.
-	if err := binary.Write(peer, binary.LittleEndian, fileSize); err != nil {
-		return err
-	}
-
-	n, err := io.Copy(peer, r)
+	response, err := encodeMessage(&Message{
+		Payload: MessageGetFileResponse{
+			RequestID: msg.RequestID,
+			Size:      fileSize + encryptionOverhead,
+			Found:     true,
+		},
+	})
 	if err != nil {
 		return err
 	}
-	fmt.Printf("[%s] written %d bytes over the network to %s\n", fs.Transport.Addr(), n, from)
 
+	fs.writeLock.Lock()
+	defer fs.writeLock.Unlock()
+
+	if err := peer.Send(response); err != nil {
+		return errors.Join(fmt.Errorf("send file response to peer %s: %w", peer.RemoteAddr(), err), peer.Close())
+	}
+	if err := peer.Send([]byte{p2p.IncomingStream}); err != nil {
+		return errors.Join(fmt.Errorf("start file response stream to peer %s: %w", peer.RemoteAddr(), err), peer.Close())
+	}
+
+	n, err := copyEncrypt(fs.EncKey, r, peer)
+	if err != nil {
+		return errors.Join(fmt.Errorf("stream file to peer %s: %w", peer.RemoteAddr(), err), peer.Close())
+	}
+	fmt.Printf("[%s] written %d bytes over the network to %s\n", fs.Transport.Addr(), n, from)
+	return nil
+}
+
+func (fs *FileServer) handleMessageGetFileResponse(from string, msg MessageGetFileResponse) error {
+	pending := fs.takeGetFromPeer(msg.RequestID, from)
+	peer, ok := fs.getPeer(from)
+	if !ok {
+		return fmt.Errorf("peer %s not in map", from)
+	}
+
+	if pending == nil {
+		if msg.Found {
+			if msg.Size < encryptionOverhead {
+				err := fmt.Errorf("invalid late file response size %d from peer %s", msg.Size, from)
+				_ = peer.Close()
+				return err
+			}
+			_, err := io.CopyN(io.Discard, peer, msg.Size)
+			peer.CloseStream()
+			if err != nil {
+				_ = peer.Close()
+				return fmt.Errorf("discard late file response from peer %s: %w", from, err)
+			}
+		}
+		return nil
+	}
+
+	if !msg.Found {
+		pending.result <- ErrFileNotFound
+		return nil
+	}
+	if msg.Size < encryptionOverhead {
+		err := fmt.Errorf("invalid file response size %d from peer %s", msg.Size, from)
+		_ = peer.Close()
+		pending.result <- err
+		return err
+	}
+	n, err := fs.storage.WriteDecrypt(fs.EncKey, fs.ID, pending.key, io.LimitReader(peer, msg.Size))
+	peer.CloseStream()
+	if err != nil {
+		_ = peer.Close()
+		pending.result <- err
+		return err
+	}
+	fmt.Printf("[%s] received %d bytes from %s\n", fs.Transport.Addr(), n, from)
+	pending.result <- nil
 	return nil
 }
 
@@ -366,21 +489,21 @@ func (fs *FileServer) handleMessageStoreFile(from string, message MessageStoreFi
 	if !ok {
 		return fmt.Errorf("peer (%s) could not be found in the peer list", from)
 	}
+	defer peer.CloseStream()
 
-	n, err := fs.storage.Write(message.ID, message.Key, io.LimitReader(peer, message.Size))
+	n, err := fs.storage.WriteDecrypt(fs.EncKey, message.ID, message.Key, io.LimitReader(peer, message.Size))
 	if err != nil {
+		_ = peer.Close()
 		return err
 	}
 	fmt.Printf("[%s] written %d bytes to disk\n", fs.Transport.Addr(), n)
 
 	peer.CloseStream()
-
 	return nil
 }
 
-func (fs *FileServer) bootstrapNetwork() error {
+func (fs *FileServer) bootstrapNetwork() {
 	for _, addr := range fs.BootstrapNodes {
-
 		if len(addr) == 0 {
 			continue
 		}
@@ -391,8 +514,6 @@ func (fs *FileServer) bootstrapNetwork() error {
 			}
 		}(addr)
 	}
-
-	return nil
 }
 
 func (fs *FileServer) Start() error {
@@ -410,4 +531,5 @@ func (fs *FileServer) Start() error {
 func init() {
 	gob.Register(MessageStoreFile{})
 	gob.Register(MessageGetFile{})
+	gob.Register(MessageGetFileResponse{})
 }

@@ -3,22 +3,26 @@ package p2p
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"sync"
 )
 
-// represents the remote node over a TCP connection
+// TCPPeer wraps a TCP connection to a remote node.
 type TCPPeer struct {
-	// underlying connection of the peer
-	// which in this case is a TCP connection
 	net.Conn
 
-	// if we dial and retrieve and conn => outbound == true
-	// else => outbound == false
 	outbound bool
 
-	wg *sync.WaitGroup
+	streamMu           sync.Mutex
+	streamReady        chan struct{}
+	streamDone         chan struct{}
+	streamCoordination bool
+	streamActive       bool
+	streamReadyClosed  bool
+	streamDoneClosed   bool
+	streamClosed       bool
 
 	authenticatedRemoteID string
 }
@@ -27,7 +31,6 @@ func NewTCPPeer(conn net.Conn, outbound bool) *TCPPeer {
 	return &TCPPeer{
 		Conn:     conn,
 		outbound: outbound,
-		wg:       &sync.WaitGroup{},
 	}
 }
 
@@ -40,10 +43,108 @@ func (p *TCPPeer) setAuthenticatedRemoteID(id string) {
 }
 
 func (p *TCPPeer) CloseStream() {
-	p.wg.Done()
+	p.streamMu.Lock()
+	defer p.streamMu.Unlock()
+	if p.streamActive && !p.streamDoneClosed {
+		close(p.streamDone)
+		p.streamDoneClosed = true
+	}
 }
+
+func (p *TCPPeer) enableStreamCoordination() {
+	p.streamMu.Lock()
+	defer p.streamMu.Unlock()
+	p.streamCoordination = true
+	p.streamReady = make(chan struct{})
+}
+
+func (p *TCPPeer) beginStream() bool {
+	p.streamMu.Lock()
+	defer p.streamMu.Unlock()
+	if p.streamClosed {
+		return false
+	}
+	p.streamActive = true
+	p.streamDone = make(chan struct{})
+	p.streamDoneClosed = false
+	if !p.streamReadyClosed {
+		close(p.streamReady)
+		p.streamReadyClosed = true
+	}
+	return true
+}
+
+func (p *TCPPeer) waitForStream() {
+	p.streamMu.Lock()
+	done := p.streamDone
+	p.streamMu.Unlock()
+
+	<-done
+
+	p.streamMu.Lock()
+	defer p.streamMu.Unlock()
+	if p.streamDone == done {
+		p.streamActive = false
+		p.streamDone = nil
+		p.streamDoneClosed = false
+		p.streamReady = make(chan struct{})
+		p.streamReadyClosed = false
+	}
+}
+
+func (p *TCPPeer) Read(b []byte) (int, error) {
+	p.streamMu.Lock()
+	if !p.streamCoordination {
+		p.streamMu.Unlock()
+		return p.Conn.Read(b)
+	}
+	ready := p.streamReady
+	p.streamMu.Unlock()
+
+	<-ready
+	p.streamMu.Lock()
+	closed := p.streamClosed
+	p.streamMu.Unlock()
+	if closed {
+		return 0, net.ErrClosed
+	}
+	return p.Conn.Read(b)
+}
+
+func (p *TCPPeer) Close() error {
+	p.streamMu.Lock()
+	if !p.streamClosed {
+		p.streamClosed = true
+		if p.streamCoordination && !p.streamReadyClosed {
+			close(p.streamReady)
+			p.streamReadyClosed = true
+		}
+		if p.streamActive && !p.streamDoneClosed {
+			close(p.streamDone)
+			p.streamDoneClosed = true
+		}
+	}
+	p.streamMu.Unlock()
+	return p.Conn.Close()
+}
+
+func (p *TCPPeer) Write(b []byte) (int, error) {
+	n := 0
+	for n < len(b) {
+		written, err := p.Conn.Write(b[n:])
+		n += written
+		if err != nil {
+			return n, err
+		}
+		if written == 0 {
+			return n, io.ErrShortWrite
+		}
+	}
+	return n, nil
+}
+
 func (p *TCPPeer) Send(b []byte) error {
-	_, err := p.Conn.Write(b)
+	_, err := p.Write(b)
 	return err
 }
 
@@ -68,21 +169,17 @@ func NewTCPTransport(opts TCPTransportOpts) *TCPTransport {
 	}
 }
 
-// implements the transport interface
-// it returns the address the transport is accepting
+// Addr returns the address the transport listens on.
 func (t *TCPTransport) Addr() string {
 	return t.ListenAddr
 }
 
-// Consume implements the transport interface
-// which will return a read-only channel
-// for reading the incoming messages received
-// from another peer in the network
+// Consume returns the channel of incoming RPCs.
 func (t *TCPTransport) Consume() <-chan RPC {
 	return t.rpcchan
 }
 
-// Close implements the Transport Interface
+// Close stops the TCP listener.
 func (t *TCPTransport) Close() error {
 	return t.listener.Close()
 }
@@ -123,12 +220,13 @@ func (t *TCPTransport) handleConn(conn net.Conn, outbound bool) {
 			t.OnPeerClose(peer)
 		}
 		fmt.Printf("dropping peer connection: %s", err)
-		conn.Close()
+		peer.Close()
 	}()
 
 	if err = t.HandshakeFunc(peer); err != nil {
 		return
 	}
+	peer.enableStreamCoordination()
 
 	if t.OnPeer != nil {
 		if err := t.OnPeer(peer); err != nil {
@@ -136,7 +234,6 @@ func (t *TCPTransport) handleConn(conn net.Conn, outbound bool) {
 		}
 	}
 	registered = true
-	// Read loop
 	for {
 		rpc := RPC{}
 		err = t.Decoder.Decode(conn, &rpc)
@@ -151,9 +248,11 @@ func (t *TCPTransport) handleConn(conn net.Conn, outbound bool) {
 		}
 
 		if rpc.Stream {
-			peer.wg.Add(1)
+			if !peer.beginStream() {
+				return
+			}
 			fmt.Printf("[%s] incoming stream, waiting...\n", conn.RemoteAddr())
-			peer.wg.Wait()
+			peer.waitForStream()
 			fmt.Printf("[%s] stream closed, resuming read loop\n", conn.RemoteAddr())
 			continue
 		}
@@ -162,7 +261,6 @@ func (t *TCPTransport) handleConn(conn net.Conn, outbound bool) {
 	}
 }
 
-// Implements the transport interface
 func (t *TCPTransport) Dial(addr string) error {
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {

@@ -25,9 +25,13 @@ func (t *httpTestTransport) Close() error            { return nil }
 func newHTTPTestServer(t *testing.T, maxUploadBytes int64) *httptest.Server {
 	t.Helper()
 	transport := &httpTestTransport{messages: make(chan p2p.RPC)}
+	encKey, err := newEncryptionKey()
+	if err != nil {
+		t.Fatal(err)
+	}
 	fs := NewFileServer(FileServerOptions{
 		ID:                "http-test",
-		EncKey:            newEncryptionKey(),
+		EncKey:            encKey,
 		StorageRoot:       t.TempDir(),
 		PathTransformFunc: CASPathTransformFunc,
 		Transport:         transport,

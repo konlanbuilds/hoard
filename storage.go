@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -43,14 +44,6 @@ type PathKey struct {
 	FileName string
 }
 
-func (p PathKey) firstPathName() string {
-	paths := strings.Split(p.PathName, "/")
-	if len(paths) == 0 {
-		return "ss"
-	}
-	return paths[0]
-}
-
 var DefaultPathTransformFunc = func(key string) PathKey {
 	return PathKey{
 		PathName: key,
@@ -59,8 +52,7 @@ var DefaultPathTransformFunc = func(key string) PathKey {
 }
 
 type StorageOpts struct {
-	// Root is the folder name of the root,
-	// containing, all the files/dirs of the system
+	// Root is the directory containing stored files.
 	Root          string
 	TransFormFunc PathTransformFunc
 }
@@ -86,57 +78,73 @@ func (s *Storage) Write(id, key string, r io.Reader) (int64, error) {
 }
 
 func (s *Storage) WriteDecrypt(enKey []byte, id, key string, r io.Reader) (int64, error) {
-	f, err := s.openFileForWrite(id, key)
-	if err != nil {
-		return 0, err
-	}
-
-	n, copyErr := copyDecrypt(enKey, r, f)
-	if err := f.Close(); err != nil && copyErr == nil {
-		copyErr = err
-	}
-	return int64(n), copyErr
-}
-
-func (s *Storage) openFileForWrite(id, key string) (*os.File, error) {
-	pathKey := s.TransFormFunc(key)
-	pathNameWithRoot := fmt.Sprintf("%s/%s/%s", s.Root, id, pathKey.PathName)
-	if err := os.MkdirAll(pathNameWithRoot, os.ModePerm); err != nil {
-		return nil, err
-	}
-
-	fullPathRoot := fmt.Sprintf("%s/%s/%s", s.Root, id, pathKey.FullPath())
-
-	return os.Create(fullPathRoot)
+	return s.writeFile(id, key, func(dst io.Writer) (int64, error) {
+		n, err := copyDecrypt(enKey, r, dst)
+		return int64(n), err
+	})
 }
 
 func (s *Storage) writeStream(id, key string, r io.Reader) (int64, error) {
-	f, err := s.openFileForWrite(id, key)
+	return s.writeFile(id, key, func(dst io.Writer) (int64, error) {
+		return io.Copy(dst, r)
+	})
+}
+
+func (s *Storage) writeFile(id, key string, write func(io.Writer) (int64, error)) (int64, error) {
+	path := s.filePath(id, key)
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, os.ModePerm); err != nil {
+		return 0, err
+	}
+
+	file, err := os.CreateTemp(dir, ".hoard-*")
 	if err != nil {
 		return 0, err
 	}
-	n, copyErr := io.Copy(f, r)
-	if err := f.Close(); err != nil && copyErr == nil {
-		copyErr = err
+	defer os.Remove(file.Name())
+
+	if info, err := os.Stat(path); err == nil {
+		if err := file.Chmod(info.Mode().Perm()); err != nil {
+			file.Close()
+			return 0, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		file.Close()
+		return 0, err
 	}
-	return n, copyErr
+
+	n, writeErr := write(file)
+	closeErr := file.Close()
+	if writeErr != nil {
+		return n, writeErr
+	}
+	if closeErr != nil {
+		return n, closeErr
+	}
+	if err := os.Rename(file.Name(), path); err != nil {
+		return n, err
+	}
+	return n, nil
 }
 
-func (s *Storage) Read(id, key string) (int64, io.Reader, error) {
+func (s *Storage) filePath(id, key string) string {
+	pathKey := s.TransFormFunc(key)
+	return filepath.Join(s.Root, id, filepath.FromSlash(pathKey.FullPath()))
+}
+
+func (s *Storage) Read(id, key string) (int64, io.ReadCloser, error) {
 	return s.readStream(id, key)
 }
 
 func (s *Storage) readStream(id, key string) (int64, io.ReadCloser, error) {
-	pathKey := s.TransFormFunc(key)
-	fullPathRoot := fmt.Sprintf("%s/%s/%s", s.Root, id, pathKey.FullPath())
-
-	file, err := os.Open(fullPathRoot)
+	file, err := os.Open(s.filePath(id, key))
 	if err != nil {
 		return 0, nil, err
 	}
 
 	fi, err := file.Stat()
 	if err != nil {
+		file.Close()
 		return 0, nil, err
 	}
 
@@ -144,10 +152,7 @@ func (s *Storage) readStream(id, key string) (int64, io.ReadCloser, error) {
 }
 
 func (s *Storage) Has(id, key string) bool {
-	pathKey := s.TransFormFunc(key)
-	fullPathRoot := fmt.Sprintf("%s/%s/%s", s.Root, id, pathKey.FullPath())
-
-	_, err := os.Stat(fullPathRoot)
+	_, err := os.Stat(s.filePath(id, key))
 	return !errors.Is(err, os.ErrNotExist)
 }
 
@@ -157,9 +162,7 @@ func (s *Storage) Delete(id, key string) error {
 	defer func() {
 		log.Printf("deleted [%s] from disk", pathKey.FileName)
 	}()
-	fullPathRoot := fmt.Sprintf("%s/%s/%s", s.Root, id, pathKey.FullPath())
-
-	if err := os.Remove(fullPathRoot); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(s.filePath(id, key)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil

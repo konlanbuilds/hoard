@@ -26,7 +26,7 @@ func makeServer(listenAddr, nodeID string, secret []byte, nodes ...string) (*Fil
 
 	tcpTransport := p2p.NewTCPTransport(tcpTransportOpts)
 	fileServerOptions := FileServerOptions{
-		EncKey:            newEncryptionKey(),
+		EncKey:            deriveEncryptionKey(secret),
 		StorageRoot:       "hoard_" + listenAddr + "_network",
 		PathTransformFunc: CASPathTransformFunc,
 		Transport:         tcpTransport,

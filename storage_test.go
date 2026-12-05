@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"testing"
@@ -32,6 +33,18 @@ func TestTransFormFunc(t *testing.T) {
 	}
 }
 
+type failingReader struct {
+	sent bool
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if !r.sent {
+		r.sent = true
+		return copy(p, []byte("partial")), nil
+	}
+	return 0, errors.New("read failed")
+}
+
 func TestStorage(t *testing.T) {
 	s := newStorage()
 	id := generateID()
@@ -52,14 +65,18 @@ func TestStorage(t *testing.T) {
 
 		_, r, err := s.Read(id, key)
 		if err != nil {
-			t.Error(err)
+			t.Fatal(err)
 		}
 
-		b, _ := io.ReadAll(r)
+		b, err := io.ReadAll(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
 
-		fmt.Println(string(b))
-
-		if string(b) != string(data) {
+		if !bytes.Equal(b, data) {
 			t.Errorf("want %s have %s", data, b)
 		}
 		if err := s.Delete(id, key); err != nil {
@@ -71,25 +88,30 @@ func TestStorage(t *testing.T) {
 		}
 
 	}
-
 }
 
-// func TestStorageDelete(t *testing.T) {
-// 	opts := StorageOpts{
-// 		TransFormFunc: CASPathTransformFunc,
-// 	}
+func TestWriteFailurePreservesExistingFile(t *testing.T) {
+	s := NewStorage(StorageOpts{
+		Root:          t.TempDir(),
+		TransFormFunc: CASPathTransformFunc,
+	})
+	if _, err := s.Write("owner", "key", bytes.NewBufferString("original")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write("owner", "key", &failingReader{}); err == nil {
+		t.Fatal("expected write error")
+	}
 
-// 	s := NewStorage(opts)
-
-// 	key := "momsspecials"
-// 	data := []byte("some image bytes")
-
-// 	if err := s.writeStream(key, bytes.NewReader(data)); err != nil {
-// 		t.Error(err)
-// 	}
-
-// 	if err := s.Delete(key); err != nil {
-// 		t.Error(err)
-// 	}
-
-// }
+	_, reader, err := s.Read("owner", "key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "original" {
+		t.Fatalf("stored data = %q, want %q", data, "original")
+	}
+}

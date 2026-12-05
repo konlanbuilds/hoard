@@ -245,9 +245,9 @@ CreateTemp
        v
 spool file on disk
        |
-       +--> write to local Storage
+       +--> encrypt and stream to peers
        |
-       +--> reopen and encrypt for peers
+       +--> rewind and atomically write plaintext to local Storage
 ```
 
 This is a deliberate compromise:
@@ -267,24 +267,14 @@ The store operation then:
 2. Copies the request body into the spool.
 3. Closes the spool and checks copy/close errors.
 4. Broadcasts `MessageStoreFile` metadata to peers.
-5. Opens the spool and writes it to local storage.
-6. Reopens the spool.
-7. Sends the incoming-stream marker to peers.
-8. Encrypts and streams the spool contents to those peers.
+5. Opens the spool and sends the encrypted stream to peers.
+6. Rewinds the spool and atomically writes the plaintext to local storage.
 
-The metadata size is `size + 16` because the encryption format adds a 16-byte overhead.
+The metadata size is `size + 16` because the encryption format adds a 16-byte overhead. The transfer key is derived from the shared P2P secret, so nodes in the same network can decrypt each other's streams.
 
 ### Failed uploads and replacements
 
-If a new upload fails, the HTTP handler deletes the partially written file. If an existing file is being replaced and the replacement fails, the handler leaves the old file in place:
-
-```go
-if !wasPresent {
-    api.fs.DeleteData(key)
-}
-```
-
-That is an important data-preservation decision. A failed replacement should not destroy a previously valid object.
+If an upload fails before local storage commits, no partial file is left behind and an existing file remains unchanged. The local write uses a temporary file followed by an atomic rename:
 
 One limitation remains: local storage is written after the replication metadata broadcast. If peer replication fails before local storage is written, the operation returns an error. The current system does not provide transactional replication or rollback across peers.
 
@@ -300,7 +290,7 @@ reader, err := api.fs.GetData(key)
 
 ### Local read
 
-If the file is local, `Storage.Read` opens it and returns an `io.Reader` backed by the file. The handler copies it directly to the response:
+If the file is local, `Storage.Read` opens it and returns an `io.ReadCloser` backed by the file. The handler copies it directly to the response and closes it afterward:
 
 ```go
 io.Copy(w, reader)

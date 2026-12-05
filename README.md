@@ -62,9 +62,11 @@ alternative transports possible.
 
 ### Storing a file
 
-1. The file server writes the file to local storage while streaming the input.
-2. It broadcasts a metadata message to connected peers.
-3. Each peer receives the encrypted stream and writes it to its own storage.
+1. The file server spools the input to disk so it can announce the transfer
+   size.
+2. It broadcasts metadata, then streams encrypted data to connected peers.
+3. Each peer decrypts and atomically stores the file; the sender then commits
+   the plaintext to local storage.
 
 ### Reading a file
 
@@ -185,8 +187,8 @@ which keeps storage identity separate from the storage implementation.
 
 ## Security considerations
 
-File contents transferred between peers are encrypted using the configured
-encryption key. The executable requires `HOARD_NODE_ID` and
+File contents transferred between peers are encrypted with a key derived from
+the shared P2P secret. The executable requires `HOARD_NODE_ID` and
 `HOARD_P2P_SECRET`; the secret must be at least 32 bytes. Peers authenticate
 each other with a versioned mutual HMAC-SHA256 handshake using fresh nonces
 before a connection is accepted. All nodes in a network must share the same

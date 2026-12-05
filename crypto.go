@@ -7,16 +7,20 @@ import (
 	"io"
 )
 
-func newEncryptionKey() []byte {
+const encryptionOverhead = aes.BlockSize
+
+func newEncryptionKey() ([]byte, error) {
 	keyBuffer := make([]byte, 32)
-	io.ReadFull(rand.Reader, keyBuffer)
-	return keyBuffer
+	if _, err := io.ReadFull(rand.Reader, keyBuffer); err != nil {
+		return nil, err
+	}
+	return keyBuffer, nil
 }
 
-func copyStream(stream cipher.Stream, blockSize int, src io.Reader, dst io.Writer) (int, error) {
+func copyStream(stream cipher.Stream, src io.Reader, dst io.Writer) (int, error) {
 	var (
 		buf = make([]byte, 32*1024)
-		nw  = blockSize
+		nw  int
 	)
 	for {
 		n, err := src.Read(buf)
@@ -25,6 +29,9 @@ func copyStream(stream cipher.Stream, blockSize int, src io.Reader, dst io.Write
 			nn, err := dst.Write(buf[:n])
 			if err != nil {
 				return 0, err
+			}
+			if nn != n {
+				return 0, io.ErrShortWrite
 			}
 			nw += nn
 		}
@@ -43,16 +50,14 @@ func copyDecrypt(key []byte, src io.Reader, dst io.Writer) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	// Read the IV from the io.Reader which in our case should be
-	// the block.Blocksize() bytes we read
 	iv := make([]byte, block.BlockSize())
-	if _, err := src.Read(iv); err != nil {
+	if _, err := io.ReadFull(src, iv); err != nil {
 		return 0, err
 	}
 
 	stream := cipher.NewCTR(block, iv)
 
-	return copyStream(stream, block.BlockSize(), src, dst)
+	return copyStream(stream, src, dst)
 }
 
 func copyEncrypt(key []byte, src io.Reader, dst io.Writer) (int, error) {
@@ -65,10 +70,17 @@ func copyEncrypt(key []byte, src io.Reader, dst io.Writer) (int, error) {
 		return 0, err
 	}
 
-	// prepend the IV to the file
-	if _, err := dst.Write(iv); err != nil {
+	n, err := dst.Write(iv)
+	if err != nil {
 		return 0, err
 	}
+	if n != len(iv) {
+		return 0, io.ErrShortWrite
+	}
 	stream := cipher.NewCTR(block, iv)
-	return copyStream(stream, block.BlockSize(), src, dst)
+	n, err = copyStream(stream, src, dst)
+	if err != nil {
+		return 0, err
+	}
+	return n + block.BlockSize(), nil
 }

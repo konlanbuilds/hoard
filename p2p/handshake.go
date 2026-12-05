@@ -27,11 +27,6 @@ const (
 
 var stableIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
-type authenticatedPeer interface {
-	AuthenticatedRemoteID() string
-	setAuthenticatedRemoteID(string)
-}
-
 // NewAuthenticatedHandshake creates a mutually authenticated HMAC-SHA256
 // handshake for peers sharing a secret.
 func NewAuthenticatedHandshake(localNodeID string, sharedSecret []byte) (HandshakeFunc, error) {
@@ -111,7 +106,7 @@ func NewAuthenticatedHandshake(localNodeID string, sharedSecret []byte) (Handsha
 		if subtle.ConstantTimeCompare(remoteMAC, expectedMAC) != 1 {
 			return errors.New("peer authentication failed")
 		}
-		peer.(authenticatedPeer).setAuthenticatedRemoteID(remoteHello.id)
+		tcpPeer.setAuthenticatedRemoteID(remoteHello.id)
 		return nil
 	}, nil
 }

@@ -2,16 +2,14 @@ package p2p
 
 import "net"
 
-// Peer is an interface that represents the remote node
+// Peer represents a connected remote node.
 type Peer interface {
 	net.Conn
 	Send([]byte) error
 	CloseStream()
 }
 
-// Transport is anything that handles communication
-// between the nodes in the network. This can be of the
-// form (TCp, UDP,websockets)
+// Transport manages peer connections and incoming messages.
 type Transport interface {
 	Addr() string
 	Dial(string) error

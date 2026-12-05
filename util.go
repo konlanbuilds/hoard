@@ -1,16 +1,17 @@
 package main
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
 )
 
-func hashKey(key string) string {
-	hash := sha256.Sum256([]byte(key))
-
-	return hex.EncodeToString(hash[:])
+func deriveEncryptionKey(secret []byte) []byte {
+	mac := hmac.New(sha256.New, secret)
+	_, _ = mac.Write([]byte("hoard-file-encryption-v1"))
+	return mac.Sum(nil)
 }
 
 func generateID() string {

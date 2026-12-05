@@ -5,8 +5,7 @@ const (
 	IncomingMessage = 0x1
 )
 
-// holds any arbitrary data being sent over each
-// transport between two nodes on the network
+// RPC carries a decoded message from a remote peer.
 type RPC struct {
 	From    string
 	Payload []byte

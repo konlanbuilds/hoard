@@ -84,15 +84,9 @@ func (api *fileAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodPut:
-		wasPresent := api.fs.storage.Has(api.fs.ID, key)
+		wasPresent := api.fs.HasData(key)
 		r.Body = http.MaxBytesReader(w, r.Body, api.maxUploadBytes)
 		if err := api.fs.StoreData(api.fs.ID, key, r.Body); err != nil {
-			if !wasPresent {
-				if deleteErr := api.fs.DeleteData(key); deleteErr != nil {
-					http.Error(w, "could not clean up failed upload", http.StatusInternalServerError)
-					return
-				}
-			}
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
 				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
@@ -116,12 +110,10 @@ func (api *fileAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "could not read file", http.StatusInternalServerError)
 			return
 		}
-		if closer, ok := reader.(io.Closer); ok {
-			defer closer.Close()
-		}
+		defer reader.Close()
 		io.Copy(w, reader)
 	case http.MethodDelete:
-		if !api.fs.storage.Has(api.fs.ID, key) {
+		if !api.fs.HasData(key) {
 			http.NotFound(w, r)
 			return
 		}
